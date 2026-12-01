@@ -291,7 +291,7 @@ export class AgentView extends ItemView {
       text: `${formatTime(job.startedAt)} · ${modelLabel(job.model)} · 思考力度 ${effortLabel(job.effort)}${took}${material}`,
     });
 
-    if (job.status === "done" && job.notePath) {
+    if (job.notePath && (job.status === "done" || job.status === "failed")) {
       item.addClass("is-clickable");
       item.onclick = () => {
         const file = this.app.vault.getAbstractFileByPath(job.notePath!);
@@ -445,6 +445,7 @@ function progressText(p: Progress | null): string {
   if (!p) return "正在启动";
   if (p.phase === "thinking") return "正在思考";
   if (p.phase === "reading") return "正在读材料";
+  if (p.phase === "searching") return "正在搜索网页";
   if (p.phase === "fetching") return "正在读网页";
   return `正在写 · ${p.chars.toLocaleString()} 字`;
 }

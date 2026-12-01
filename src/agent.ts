@@ -38,7 +38,7 @@ export class CancelledError extends AgentError {}
 
 /** What a long run is doing right now, for progress displays. */
 export interface Progress {
-  phase: "thinking" | "reading" | "fetching" | "writing";
+  phase: "thinking" | "reading" | "searching" | "fetching" | "writing";
   chars: number; // text written so far in the current reply
 }
 
@@ -53,7 +53,7 @@ interface RunOptions extends ModelChoice {
   onProgress?: (p: Progress) => void;
 }
 
-const NOT_LOGGED_IN = "Claude Code 还没登录：在终端运行 `claude auth login`（Pro/Max 账号），然后重试。";
+const NOT_LOGGED_IN = "Claude Code 没有登录或登录已过期：在终端运行 `claude auth login`（Pro/Max 账号），然后重试。";
 
 export function findClaude(): string {
   const home = os.homedir();
@@ -76,7 +76,8 @@ async function runAgent(cfg: AgentConfig, opts: RunOptions): Promise<string> {
   const abort = () => abortController.abort();
   signal?.addEventListener("abort", abort);
   let result: any;
-  let chars = 0;
+  let chars = 0; // text written in the current message, counting a writing tool's input
+  let writing = false;
   try {
     for await (const m of query({
       prompt,
@@ -105,9 +106,15 @@ async function runAgent(cfg: AgentConfig, opts: RunOptions): Promise<string> {
         else if (e.type === "content_block_start") {
           const block = e.content_block;
           if (block.type === "thinking") onProgress({ phase: "thinking", chars });
-          else if (block.type === "tool_use") onProgress({ phase: block.name === "WebFetch" ? "fetching" : "reading", chars });
+          else if (block.type === "tool_use") {
+            writing = TOOL_PHASES[block.name] === "writing";
+            onProgress({ phase: TOOL_PHASES[block.name] ?? "reading", chars });
+          }
         } else if (e.type === "content_block_delta" && e.delta.type === "text_delta") {
           chars += e.delta.text.length;
+          onProgress({ phase: "writing", chars });
+        } else if (e.type === "content_block_delta" && e.delta.type === "input_json_delta" && writing) {
+          chars += e.delta.partial_json.replace(/\\u[0-9a-fA-F]{4}|\\./g, "x").length; // count escapes as one character
           onProgress({ phase: "writing", chars });
         }
       }
@@ -127,7 +134,7 @@ async function runAgent(cfg: AgentConfig, opts: RunOptions): Promise<string> {
 }
 
 function friendly(message = ""): AgentError {
-  if (/not logged in|\/login|invalid api key|authentication/i.test(message)) return new AgentError(NOT_LOGGED_IN);
+  if (/not logged in|\/login|invalid api key|authenticat|oauth/i.test(message)) return new AgentError(NOT_LOGGED_IN);
   const outdated = message.match(/Claude Code ([\d.]+) does not support this model; version ([\d.]+)/i);
   if (outdated) {
     return new AgentError(
@@ -135,9 +142,17 @@ function friendly(message = ""): AgentError {
     );
   }
   if (/rate.?limit|usage limit|limit reached/i.test(message)) return new AgentError(`用量达到上限：${message}`);
-  if (/max.?turns/i.test(message)) return new AgentError("Agent 轮次用完了还没做完，试着把要求拆小一点。");
+  if (/max(imum)?[\s\S]{0,20}turns/i.test(message)) {
+    return new AgentError("Agent 用完了允许的轮数还没写完（每次搜索、读网页或读文件都算一轮）。可以重试，或者把要求缩小一点。");
+  }
   return new AgentError(`Agent 出错：${message}`);
 }
+
+const TOOL_PHASES: Record<string, Progress["phase"]> = {
+  WebSearch: "searching",
+  WebFetch: "fetching",
+  mcp__guide__append_to_guide: "writing",
+};
 
 function scratchDir(): string {
   const dir = path.join(os.tmpdir(), "obsidian-study-agent");
@@ -161,7 +176,7 @@ function withQuotes(text: string, quotes: Quote[] = []): string {
 
 const GUIDE_SYSTEM = `You write study guides as Obsidian notes.
 
-Your final reply must be ONLY the Markdown of the note — no code fence around it, no YAML frontmatter, nothing before the title.
+Deliver the note with the append_to_guide tool, in order, one part per call: the first part starts with "# <title>", and each part is one chapter or a few sections (at most about 8,000 characters). Do not try to write a long note in a single reply: a reply has a length limit and anything past it is lost. Plain Markdown only — no code fence around it, no YAML frontmatter. When the last part is in, reply with one short line saying the guide is done.
 
 Structure it for learning, not as a summary:
 - Start with "# <title>", then "## 学习目标" (learning objectives) as a short list.
@@ -171,7 +186,19 @@ Structure it for learning, not as a summary:
 - Math: inline $...$, display $$...$$ on their own lines.
 - End with "## 小结" (recap) and "## 练习" (a few practice questions).
 
-Write in the language the user writes in (default 简体中文), keeping standard technical terms in English where that is how they are usually written.`;
+Write in the language the user writes in (default 简体中文), keeping standard technical terms in English where that is how they are usually written.
+
+You can search the web (WebSearch) and read pages (WebFetch). Use them when the learner gives a link, asks you to look things up, or the topic is recent or niche enough that you should check it. Keep research focused, about 5 searches and 10 page reads at most, then write: research only feeds the note. The note is always the complete guide, never research notes or a plan.`;
+
+// Every search, page read, file read and appended part is a turn; leave room for a researched, book-length guide.
+const GUIDE_MAX_TURNS = 60;
+
+/** Generation stopped part-way; `markdown` holds the parts written so far. */
+export class PartialGuideError extends AgentError {
+  constructor(message: string, readonly markdown: string) {
+    super(message);
+  }
+}
 
 export interface GuideSource {
   request: string;
@@ -197,15 +224,51 @@ export async function generateGuide(
   } else if (src.material?.text) {
     attachment = `<material name="${src.material.name}">\n${src.material.text}\n</material>\n\n`;
   }
-  if (/https?:\/\//.test(src.request)) tools.push("WebFetch");
+  tools.push("WebSearch", "WebFetch");
 
   const request = src.request.trim()
     ? `Create a study guide from this material / request:\n\n${src.request}`
     : "Create a study guide from the material above.";
 
+  // The note arrives in parts through a tool, so its length is not bound by one reply's output limit.
+  const parts: string[] = [];
+  const written = () => parts.reduce((n, p) => n + p.length, 0);
+  const server = createSdkMcpServer({
+    name: "guide",
+    version: "1.0.0",
+    tools: [
+      tool(
+        "append_to_guide",
+        "Append the next part of the study guide (Markdown), in order. Call it once per chapter or few sections until the guide is complete.",
+        { markdown: z.string().describe("The next part of the note, continuing from the previous part.") },
+        async ({ markdown }) => {
+          parts.push(markdown.trim());
+          return { content: [{ type: "text" as const, text: `Part ${parts.length} appended (${written()} characters so far).` }] };
+        },
+      ),
+    ],
+  });
+  const onProgress = run.onProgress && ((p: Progress) => run.onProgress!({ ...p, chars: written() + (p.phase === "writing" ? p.chars : 0) }));
+
   try {
-    const text = await runAgent(cfg, { ...choice, system: GUIDE_SYSTEM, prompt: attachment + request, tools, maxTurns: 12, cwd, ...run });
-    return text.replace(/^```(?:markdown|md)?\s*\n/, "").replace(/\n```\s*$/, "").trim() + "\n";
+    const reply = await runAgent(cfg, {
+      ...choice,
+      system: GUIDE_SYSTEM,
+      prompt: attachment + request,
+      tools,
+      mcpServers: { guide: server },
+      maxTurns: GUIDE_MAX_TURNS,
+      cwd,
+      signal: run.signal,
+      onProgress,
+    });
+    // A model that ignored the tool and wrote the note as its reply still counts.
+    const text = parts.length ? parts.join("\n\n") : reply.replace(/^```(?:markdown|md)?\s*\n/, "").replace(/\n```\s*$/, "");
+    if (!/^#\s/m.test(text)) throw new AgentError("Claude 没有写出指南正文，请重试。");
+    return text.trim() + "\n";
+  } catch (err) {
+    if (parts.length && !(err instanceof CancelledError)) throw new PartialGuideError((err as Error).message, parts.join("\n\n").trim() + "\n");
+    throw err;
   } finally {
     if (cwd) fs.rmSync(cwd, { recursive: true, force: true });
   }

@@ -3,7 +3,7 @@
 // finished, or failed. Jobs are saved: one cut off by quitting Obsidian shows up
 // as interrupted on the next start.
 import { normalizePath, Notice, TFile } from "obsidian";
-import { CancelledError, generateGuide, type GuideSource, type ModelChoice, type Progress } from "./agent";
+import { CancelledError, generateGuide, PartialGuideError, type GuideSource, type ModelChoice, type Progress } from "./agent";
 import type StudyAgentPlugin from "./main";
 
 export type JobStatus = "running" | "done" | "failed" | "interrupted" | "cancelled";
@@ -137,6 +137,15 @@ export class GuideJobs {
     } catch (err) {
       if (err instanceof CancelledError) {
         job.status = this.unloading ? "interrupted" : "cancelled";
+      } else if (err instanceof PartialGuideError) {
+        // Keep what was written: a long guide can take many minutes.
+        const warning = `> [!warning] 这篇指南没有写完\n> 生成在中途停止：${err.message}\n\n`;
+        const file = await this.save(err.markdown.replace(/^(#\s+.+\n+)/, `$1${warning}`), job.request, material);
+        job.status = "failed";
+        job.notePath = file.path;
+        job.title = file.basename;
+        job.error = `只写完了一部分（已保存，点击打开）：${err.message}`;
+        new Notice(`学习指南没有写完，已保存写好的部分：${file.basename}`, 10000);
       } else {
         job.status = "failed";
         job.error = (err as Error).message;
